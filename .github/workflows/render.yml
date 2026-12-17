@@ -1,0 +1,159 @@
+name: Render Short Dividen
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "stills = 12 foto uji dulu | video = render penuh"
+        type: choice
+        options: [stills, video]
+        default: stills
+      chunks:
+        description: "Jumlah potongan paralel (mode video)"
+        default: "12"
+      voice:
+        description: "edge-tts gagal? silent-ok = lanjut tanpa suara"
+        type: choice
+        options: [edge-tts, silent-ok]
+        default: edge-tts
+
+env:
+  CHROME_LIBS: libnss3 libdbus-1-3 libatk1.0-0 libatk-bridge2.0-0 libxrandr2 libxkbcommon0 libxfixes3 libxcomposite1 libxdamage1 libpango-1.0-0 libcairo2 libcups2 libgbm1 ffmpeg unzip
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.m.outputs.matrix }}
+    steps:
+      - id: m
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          n = max(1, int("${{ inputs.chunks }}"))
+          print("matrix=" + json.dumps(list(range(n))))
+          PY
+
+  stills:
+    if: ${{ inputs.mode == 'stills' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unzip proyek.zip
+        run: unzip -q proyek.zip -d app
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Library Chrome
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y $CHROME_LIBS
+          sudo apt-get install -y libasound2t64 || sudo apt-get install -y libasound2
+      - name: npm install
+        working-directory: app
+        run: npm install --no-audit --no-fund
+      - name: Render 12 still
+        working-directory: app
+        run: node scripts/dividen-stills.mjs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dividen-stills
+          path: app/out/dividen/stills
+
+  prepare:
+    if: ${{ inputs.mode == 'video' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unzip proyek.zip
+        run: unzip -q proyek.zip -d app
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Paket suara
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y ffmpeg
+          python -m pip install edge-tts numpy scipy
+      - name: Suara + audio mix
+        working-directory: app
+        env:
+          ALLOW_SILENT: ${{ inputs.voice == 'silent-ok' && '1' || '' }}
+        run: |
+          python scripts/gen-voice.py
+          python scripts/gen-audio.py
+          ls -la public
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dividen-prepared
+          path: |
+            app/public/dividen_vo.wav
+            app/public/dividen_mix.wav
+            app/src/videos/dividen/timing.json
+            app/src/videos/dividen/caption_chunks.json
+
+  render:
+    needs: [plan, prepare]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      matrix:
+        chunk: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unzip proyek.zip
+        run: unzip -q proyek.zip -d app
+      - uses: actions/download-artifact@v4
+        with:
+          name: dividen-prepared
+          path: app
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Library Chrome
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y $CHROME_LIBS
+          sudo apt-get install -y libasound2t64 || sudo apt-get install -y libasound2
+      - name: npm install
+        working-directory: app
+        run: npm install --no-audit --no-fund
+      - name: Render potongan ${{ matrix.chunk }}
+        working-directory: app
+        env:
+          CONCURRENCY: "2"
+        run: node scripts/dividen-video.mjs --chunk ${{ matrix.chunk }} --of ${{ inputs.chunks }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: chunk-${{ matrix.chunk }}
+          path: app/out/dividen/chunks/*.mp4
+
+  assemble:
+    needs: [render]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unzip proyek.zip
+        run: unzip -q proyek.zip -d app
+      - uses: actions/download-artifact@v4
+        with:
+          name: dividen-prepared
+          path: app
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: chunk-*
+          path: app/out/dividen/chunks
+          merge-multiple: true
+      - name: Gabung + pasang suara
+        working-directory: app
+        run: |
+          sudo apt-get update -y && sudo apt-get install -y ffmpeg
+          bash scripts/dividen-assemble.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Dividen_Final
+          path: app/out/dividen/Dividen_Final.mp4
